@@ -1,0 +1,40 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(xargs file:*)",
+      "Bash(xargs:*)",
+      "Bash(sqlite3:*)",
+      "WebSearch",
+      "Bash(pip show:*)",
+      "Bash(/opt/homebrew/bin/python3:*)",
+      "WebFetch(domain:www.reaper.fm)",
+      "Bash(cat:*)",
+      "WebFetch(domain:python-reapy.readthedocs.io)",
+      "Bash(pip3 show:*)",
+      "Bash(python3:*)",
+      "WebFetch(domain:www.extremraym.com)",
+      "WebFetch(domain:mespotin.uber.space)",
+      "WebFetch(domain:github.com)",
+      "Bash(plutil:*)",
+      "Bash(pip3 list:*)",
+      "Bash(pipx list:*)",
+      "Bash(python3.13 -c \"import reapy; print\\('reapy ok'\\)\" 2>&1)",
+      "Bash(python3.12 -c \"import reapy; print\\('reapy ok'\\)\" 2>&1)",
+      "Bash(python3.14 -c \"import reapy; print\\(reapy.__file__\\)\")",
+      "Bash(python3.14 -c \"import reapy; reapy.config.configure_reaper\\(\\)\" 2>&1)",
+      "Bash(gh api:*)",
+      "Bash(python3.14 -c \"\nfrom reapy.config.resource_path import get_resource_path\nprint\\(get_resource_path\\(\\)\\)\n\" 2>&1)",
+      "Bash(python3.14 -c \"\nfrom reapy.config.shared_library import get_python_shared_library\nprint\\(get_python_shared_library\\(\\)\\)\n\" 2>&1)",
+      "Bash(osascript -e 'tell application \"REAPER\" to quit' 2>&1)",
+      "Bash(cp \"/Users/bkazez/Library/Application Support/REAPER/reaper.ini\" \"/Users/bkazez/Library/Application Support/REAPER/reaper.ini.reapy-broken\" && cp \"/Users/bkazez/Library/Application Support/REAPER/reaper.ini.before-reapy.bak\" \"/Users/bkazez/Library/Application Support/REAPER/reaper.ini\" && echo \"restored\")",
+      "Bash(echo -e '\\\\n[reapy]\\\\nactivate_reapy_server=\"_RSVzHvBWMkPknBLPkPbb6fa4wYTwUvf5JHPv8FrDi7\"' >> \"/Users/bkazez/Library/Application Support/REAPER/reaper-extstate.ini\")",
+      "Bash(/Applications/REAPER.app/Contents/MacOS/REAPER -nonewinst /opt/homebrew/lib/python3.14/site-packages/reapy/reascripts/activate_reapy_server.py 2>&1; sleep 2; python3 -c \"import reapy; p = reapy.Project\\(\\); print\\('Connected:', p.name\\)\" 2>&1)",
+      "Read(//opt/homebrew/Cellar/python@3.14/3.14.0_1/Frameworks/Python.framework/Versions/3.14/**)",
+      "Read(//opt/homebrew/**)",
+      "Bash(/Applications/REAPER.app/Contents/MacOS/REAPER -nonewinst \"/Users/bkazez/Library/Application Support/REAPER/Scripts/start_reapy_server.lua\" 2>&1; sleep 3; python3 -c \"import reapy; p = reapy.Project\\(\\); print\\('Connected:', p.name\\)\" 2>&1)",
+      "Bash(curl -s \"http://localhost:2307/_/\" 2>&1 | head -20)",
+      "Bash(osascript -e 'tell application \"REAPER\" to quit' 2>&1 && sleep 3 && open -a REAPER && sleep 5 && curl -s \"http://localhost:2307/\" | head -5)",
+      "Bash(git init:*)"
+    ]
+  }
+}

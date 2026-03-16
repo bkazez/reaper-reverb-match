@@ -1,0 +1,423 @@
+desc:Reverb Match - Bark-Band Spectral Distance
+
+// Per-frame spectral shape comparison of ch1 vs ch2.
+// Groups FFT bins into 24 Bark bands, computes the log
+// power ratio per band (cancels source spectrum), then
+// measures how flat the ratio is (flat = matching reverb).
+// Score is smoothed over a 3-second EMA window.
+//
+// ch1 = recording with natural reverb (target)
+// ch2 = Altiverb candidate output
+
+@init
+
+FRAME_SIZE = 4096;
+SILENCE_THRESHOLD = 0.0001;
+BAND_NOISE_FLOOR = pow(10, -10);
+LSD_MAX_DB = 15.0;
+NUM_BARK_BANDS = 24;
+EMA_TIME_SEC = 2.0;
+
+// Memory layout
+ch1_frame = 0;
+ch2_frame = FRAME_SIZE;
+fft1_buf = 2 * FRAME_SIZE;
+fft2_buf = 3 * FRAME_SIZE;
+win_buf = 4 * FRAME_SIZE;
+BARK_MEM = 5 * FRAME_SIZE;
+bark_edge_bin = BARK_MEM;
+band_p1 = BARK_MEM + 30;
+band_p2 = BARK_MEM + 60;
+band_d_db = BARK_MEM + 90;
+ema_band_dev = BARK_MEM + 120;   // smoothed per-band deviation for display
+sort_buf = BARK_MEM + 150;       // temp buffer for median sort (24 values)
+band_center_hz = BARK_MEM + 180; // geometric center frequency per band
+
+// Hanning window
+i = 0;
+loop(FRAME_SIZE,
+  win_buf[i] = 0.5 * (1 - cos(2 * $pi * i / (FRAME_SIZE - 1)));
+  i += 1;
+);
+
+// Bark critical band edge frequencies (Hz)
+hz_tmp = BARK_MEM + 200;
+hz_tmp[0]  = 20;    hz_tmp[1]  = 100;
+hz_tmp[2]  = 200;   hz_tmp[3]  = 300;
+hz_tmp[4]  = 400;   hz_tmp[5]  = 510;
+hz_tmp[6]  = 630;   hz_tmp[7]  = 770;
+hz_tmp[8]  = 920;   hz_tmp[9]  = 1080;
+hz_tmp[10] = 1270;  hz_tmp[11] = 1480;
+hz_tmp[12] = 1720;  hz_tmp[13] = 2000;
+hz_tmp[14] = 2320;  hz_tmp[15] = 2700;
+hz_tmp[16] = 3150;  hz_tmp[17] = 3700;
+hz_tmp[18] = 4400;  hz_tmp[19] = 5300;
+hz_tmp[20] = 6400;  hz_tmp[21] = 7700;
+hz_tmp[22] = 9500;  hz_tmp[23] = 12000;
+hz_tmp[24] = 15500;
+
+// Convert Hz to FFT bin indices
+i = 0;
+loop(NUM_BARK_BANDS + 1,
+  bin = floor(hz_tmp[i] * FRAME_SIZE / srate + 0.5);
+  (bin < 1) ? (bin = 1);
+  (bin > FRAME_SIZE / 2) ? (bin = FRAME_SIZE / 2);
+  bark_edge_bin[i] = bin;
+  i += 1;
+);
+
+// Geometric center frequency per band (for display)
+i = 0;
+loop(NUM_BARK_BANDS,
+  band_center_hz[i] = sqrt(hz_tmp[i] * hz_tmp[i + 1]);
+  i += 1;
+);
+
+// EMA smoothing coefficient: alpha per frame
+frames_per_sec = srate / FRAME_SIZE;
+ema_alpha = 1.0 / (frames_per_sec * EMA_TIME_SEC);
+
+// Initialize smoothed values
+ema_lsd_db = 0;
+ema_d_mean_db = 0;
+ema_initialized = 0;
+
+b = 0;
+loop(NUM_BARK_BANDS,
+  ema_band_dev[b] = 0;
+  b += 1;
+);
+
+sample_pos = 0;
+frame_count = 0;
+lsd_db = 0;
+dbg_ch1_rms = 0;
+dbg_ch2_rms = 0;
+dbg_n_bands = 0;
+dbg_d_mean_db = 0;
+
+// True average accumulators (reset on play start)
+sum_lsd_db = 0;
+avg_frame_count = 0;
+avg_score = 0;
+prev_play_state = 0;
+
+@sample
+
+// Detect play start -> reset accumulators
+cur_play = play_state & 1;
+((cur_play == 1) && (prev_play_state == 0)) ? (
+  sum_lsd_db = 0;
+  avg_frame_count = 0;
+  avg_score = 0;
+  frame_count = 0;
+  ema_initialized = 0;
+);
+prev_play_state = cur_play;
+
+ch1_frame[sample_pos] = spl0;
+ch2_frame[sample_pos] = spl1;
+sample_pos += 1;
+
+(sample_pos >= FRAME_SIZE) ? (
+  // RMS energy for silence gate
+  ch1_energy = 0;
+  ch2_energy = 0;
+  i = 0;
+  loop(FRAME_SIZE,
+    ch1_energy += ch1_frame[i] * ch1_frame[i];
+    ch2_energy += ch2_frame[i] * ch2_frame[i];
+    i += 1;
+  );
+  dbg_ch1_rms = sqrt(ch1_energy / FRAME_SIZE);
+  dbg_ch2_rms = sqrt(ch2_energy / FRAME_SIZE);
+
+  ((dbg_ch1_rms > SILENCE_THRESHOLD) && (dbg_ch2_rms > SILENCE_THRESHOLD)) ? (
+    // Window and FFT
+    i = 0;
+    loop(FRAME_SIZE,
+      fft1_buf[i] = ch1_frame[i] * win_buf[i];
+      fft2_buf[i] = ch2_frame[i] * win_buf[i];
+      i += 1;
+    );
+    fft_real(fft1_buf, FRAME_SIZE);
+    fft_permute(fft1_buf, FRAME_SIZE / 2);
+    fft_real(fft2_buf, FRAME_SIZE);
+    fft_permute(fft2_buf, FRAME_SIZE / 2);
+
+    // Sum power into Bark bands
+    b = 0;
+    loop(NUM_BARK_BANDS,
+      band_p1[b] = 0;
+      band_p2[b] = 0;
+      k = bark_edge_bin[b];
+      k_end = bark_edge_bin[b + 1];
+      loop(k_end - k,
+        ri = k * 2;
+        band_p1[b] += fft1_buf[ri] * fft1_buf[ri] + fft1_buf[ri + 1] * fft1_buf[ri + 1];
+        band_p2[b] += fft2_buf[ri] * fft2_buf[ri] + fft2_buf[ri + 1] * fft2_buf[ri + 1];
+        k += 1;
+      );
+      b += 1;
+    );
+
+    // Compute per-band log ratio
+    n_bands = 0;
+    b = 0;
+    loop(NUM_BARK_BANDS,
+      ((band_p1[b] > BAND_NOISE_FLOOR) && (band_p2[b] > BAND_NOISE_FLOOR)) ? (
+        band_d_db[b] = 10.0 * (log(band_p2[b]) - log(band_p1[b])) / log(10);
+        sort_buf[n_bands] = band_d_db[b];
+        n_bands += 1;
+      ) : (
+        band_d_db[b] = 0;
+      );
+      b += 1;
+    );
+    dbg_n_bands = n_bands;
+
+    (n_bands > 1) ? (
+      // Bubble sort to find median (24 elements max, trivially fast)
+      i = 0;
+      loop(n_bands - 1,
+        j = 0;
+        loop(n_bands - 1 - i,
+          (sort_buf[j] > sort_buf[j + 1]) ? (
+            tmp = sort_buf[j];
+            sort_buf[j] = sort_buf[j + 1];
+            sort_buf[j + 1] = tmp;
+          );
+          j += 1;
+        );
+        i += 1;
+      );
+      d_median_db = (sort_buf[floor((n_bands - 1) / 2)] + sort_buf[ceil((n_bands - 1) / 2)]) * 0.5;
+      dbg_d_mean_db = d_median_db;
+
+      // Instantaneous LSD: RMS deviation from median
+      sum_d2 = 0;
+      b = 0;
+      loop(NUM_BARK_BANDS,
+        ((band_p1[b] > BAND_NOISE_FLOOR) && (band_p2[b] > BAND_NOISE_FLOOR)) ? (
+          dev = band_d_db[b] - d_median_db;
+          sum_d2 += dev * dev;
+        );
+        b += 1;
+      );
+      lsd_db = sqrt(sum_d2 / n_bands);
+
+      // EMA smoothing
+      (ema_initialized == 0) ? (
+        ema_lsd_db = lsd_db;
+        ema_d_mean_db = d_median_db;
+        b = 0;
+        loop(NUM_BARK_BANDS,
+          ema_band_dev[b] = band_d_db[b] - d_median_db;
+          b += 1;
+        );
+        ema_initialized = 1;
+      ) : (
+        ema_lsd_db += ema_alpha * (lsd_db - ema_lsd_db);
+        ema_d_mean_db += ema_alpha * (d_median_db - ema_d_mean_db);
+        b = 0;
+        loop(NUM_BARK_BANDS,
+          dev = band_d_db[b] - d_median_db;
+          ema_band_dev[b] += ema_alpha * (dev - ema_band_dev[b]);
+          b += 1;
+        );
+      );
+
+      // Accumulate true average
+      sum_lsd_db += lsd_db;
+      avg_frame_count += 1;
+      avg_score = max(0, min(1, 1.0 - (sum_lsd_db / avg_frame_count) / LSD_MAX_DB));
+
+      slider1 = avg_score;
+    );
+    // n_bands <= 1: hold last values (don't update)
+
+    frame_count += 1;
+    slider2 = frame_count;
+  );
+  // Silence: hold last values (don't update)
+
+  sample_pos = 0;
+);
+
+@gfx 500 430
+
+gfx_setfont(1, "Arial", 16);
+gfx_set(0.12, 0.12, 0.14);
+gfx_rect(0, 0, gfx_w, gfx_h);
+
+MARGIN = 12;
+LINE_H = 22;
+y = MARGIN;
+
+// Status + frames
+gfx_x = MARGIN; gfx_y = y;
+(play_state & 1) ? (
+  gfx_set(0.3, 0.8, 0.4);
+  gfx_drawstr("Playing");
+) : (
+  gfx_set(0.5, 0.5, 0.5);
+  gfx_drawstr("Stopped");
+);
+gfx_set(0.5, 0.5, 0.5);
+gfx_x = gfx_w - 140; gfx_y = y;
+gfx_drawstr("Frames: ");
+gfx_drawnumber(frame_count, 0);
+y += LINE_H;
+
+// LSD (smoothed)
+gfx_set(0.7, 0.7, 0.7);
+gfx_x = MARGIN; gfx_y = y;
+gfx_drawstr("Shape distance: ");
+gfx_drawnumber(ema_lsd_db, 2);
+gfx_drawstr(" dB   Median offset: ");
+gfx_drawnumber(ema_d_mean_db, 1);
+gfx_drawstr(" dB");
+y += LINE_H + 4;
+
+// Average score (what gets reported)
+gfx_setfont(2, "Arial", 48);
+score = avg_score;
+(score < 0.5) ? (
+  gfx_set(1.0, score * 2, 0.1);
+) : (
+  gfx_set(1.0 - (score - 0.5) * 2, 1.0, 0.1);
+);
+gfx_x = MARGIN; gfx_y = y;
+gfx_drawnumber(score, 4);
+
+// Label
+gfx_setfont(1, "Arial", 12);
+gfx_set(0.4, 0.4, 0.4);
+gfx_x = MARGIN + 160; gfx_y = y + 20;
+gfx_drawstr("avg (");
+gfx_drawnumber(avg_frame_count, 0);
+gfx_drawstr(" frames)");
+y += 52;
+
+// Score bar (average)
+BAR_H = 12;
+bar_w = gfx_w - MARGIN * 2;
+gfx_set(0.2, 0.2, 0.2);
+gfx_rect(MARGIN, y, bar_w, BAR_H);
+fill_w = score * bar_w;
+(score < 0.5) ? (
+  gfx_set(1.0, score * 2, 0.1);
+) : (
+  gfx_set(1.0 - (score - 0.5) * 2, 1.0, 0.1);
+);
+gfx_rect(MARGIN, y, fill_w, BAR_H);
+y += BAR_H + 4;
+
+// Live EMA bar (smaller, for real-time feedback)
+ema_score = max(0, min(1, 1.0 - ema_lsd_db / LSD_MAX_DB));
+LIVE_BAR_H = 6;
+gfx_set(0.15, 0.15, 0.15);
+gfx_rect(MARGIN, y, bar_w, LIVE_BAR_H);
+fill_w = ema_score * bar_w;
+gfx_set(0.3, 0.4, 0.6);
+gfx_rect(MARGIN, y, fill_w, LIVE_BAR_H);
+y += LIVE_BAR_H + 10;
+
+// Per-band ratio bar chart (smoothed)
+gfx_setfont(1, "Arial", 11);
+gfx_set(0.5, 0.5, 0.5);
+gfx_x = MARGIN; gfx_y = y;
+gfx_drawstr("Per-band spectral ratio (dB, median-removed, 2s avg):");
+y += 16;
+
+CHART_H = 100;
+CHART_W = gfx_w - MARGIN * 2;
+chart_y_center = y + CHART_H / 2;
+
+// Background
+gfx_set(0.08, 0.08, 0.10);
+gfx_rect(MARGIN, y, CHART_W, CHART_H);
+
+// Center line (0 dB deviation)
+gfx_set(0.25, 0.25, 0.25);
+gfx_line(MARGIN, chart_y_center, MARGIN + CHART_W, chart_y_center);
+
+// +/- reference lines at 2 dB
+ref_px = 2.0 * (CHART_H / 2) / 10.0;
+gfx_set(0.18, 0.18, 0.18);
+gfx_line(MARGIN, chart_y_center - ref_px, MARGIN + CHART_W, chart_y_center - ref_px);
+gfx_line(MARGIN, chart_y_center + ref_px, MARGIN + CHART_W, chart_y_center + ref_px);
+
+// Bar width (used for both bars and labels)
+bw = CHART_W / NUM_BARK_BANDS;
+DB_RANGE = 10.0;
+
+// Draw bars (using smoothed values)
+(dbg_n_bands > 0) ? (
+  b = 0;
+  loop(NUM_BARK_BANDS,
+    dev_db = ema_band_dev[b];
+    bar_h = dev_db * (CHART_H / 2) / DB_RANGE;
+
+    (bar_h > CHART_H / 2) ? (bar_h = CHART_H / 2);
+    (bar_h < -CHART_H / 2) ? (bar_h = -CHART_H / 2);
+
+    abs_dev = abs(dev_db);
+    (abs_dev < 2) ? (
+      gfx_set(0.2, 0.7, 0.3);
+    ) : (abs_dev < 5) ? (
+      gfx_set(0.9, 0.7, 0.1);
+    ) : (
+      gfx_set(0.9, 0.2, 0.1);
+    );
+
+    bx = MARGIN + b * bw;
+    (bar_h >= 0) ? (
+      gfx_rect(bx + 1, chart_y_center - bar_h, bw - 2, max(1, bar_h));
+    ) : (
+      gfx_rect(bx + 1, chart_y_center, bw - 2, max(1, -bar_h));
+    );
+
+    b += 1;
+  );
+);
+
+// Frequency labels below chart (staggered rows to avoid overlap)
+LABEL_ROW_H = 10;
+label_y = y + CHART_H + 2;
+gfx_setfont(3, "Arial", 9);
+gfx_set(0.4, 0.4, 0.4);
+b = 0;
+loop(NUM_BARK_BANDS,
+  freq = band_center_hz[b];
+
+  (freq >= 10000) ? (
+    sprintf(#freq_str, "%.0fk", freq / 1000);
+  ) : (freq >= 1000) ? (
+    sprintf(#freq_str, "%.1fk", freq / 1000);
+  ) : (
+    sprintf(#freq_str, "%.0f", freq);
+  );
+
+  gfx_measurestr(#freq_str, str_w, str_h);
+  gfx_x = MARGIN + b * bw + (bw - str_w) / 2;
+  gfx_y = label_y + (b % 2) * LABEL_ROW_H;
+  gfx_drawstr(#freq_str);
+
+  b += 1;
+);
+
+y += CHART_H + 2 + LABEL_ROW_H * 2 + 4;
+
+// Debug
+gfx_setfont(1, "Arial", 12);
+gfx_set(0.35, 0.35, 0.35);
+gfx_x = MARGIN; gfx_y = y;
+gfx_drawstr("ch1 RMS: ");
+gfx_drawnumber(dbg_ch1_rms, 4);
+gfx_drawstr("   ch2 RMS: ");
+gfx_drawnumber(dbg_ch2_rms, 4);
+gfx_drawstr("   Bands: ");
+gfx_drawnumber(dbg_n_bands, 0);
+gfx_drawstr("/");
+gfx_drawnumber(NUM_BARK_BANDS, 0);
